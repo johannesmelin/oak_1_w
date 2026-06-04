@@ -1,0 +1,15 @@
+.venv/
+.cache/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+captures/
+datasets/
+training_runs/
+runs/
+*.pt
+*.blob
+*.log
+*~
