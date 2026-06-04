@@ -1,0 +1,12 @@
+{
+  "h_low": 25,
+  "h_high": 179,
+  "s_low": 31,
+  "s_high": 237,
+  "v_low": 232,
+  "v_high": 255,
+  "wrap_hue": false,
+  "open_kernel": 2,
+  "close_kernel": 1,
+  "project": "oak_1_w"
+}

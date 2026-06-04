@@ -8,6 +8,7 @@ import json
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import asdict, dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -266,6 +267,36 @@ class SharedState:
             self.condition.notify_all()
 
 
+class RateLimiter:
+    def __init__(self, interval_s: float) -> None:
+        self.interval_s = max(0.0, interval_s)
+        self.last_time = 0.0
+
+    def ready(self) -> bool:
+        if self.interval_s <= 0:
+            return True
+        now = time.monotonic()
+        if now - self.last_time < self.interval_s:
+            return False
+        self.last_time = now
+        return True
+
+
+class MovingAverage:
+    def __init__(self, window: int) -> None:
+        self.values: deque[float] = deque(maxlen=max(1, window))
+
+    def update(self, value: float | None) -> float | None:
+        if value is not None:
+            self.values.append(value)
+        if not self.values:
+            return None
+        return float(np.mean(self.values))
+
+    def reset(self) -> None:
+        self.values.clear()
+
+
 def create_rgb_queue(
     pipeline: dai.Pipeline,
     width: int,
@@ -308,28 +339,49 @@ def odd_kernel(value: int) -> int:
     return value if value % 2 == 1 else value + 1
 
 
-def apply_hsv_filter(frame: np.ndarray, settings: HsvSettings) -> tuple[np.ndarray, np.ndarray]:
-    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+def clamp_left_right_mask(value: float) -> float:
+    return max(0.0, min(45.0, float(value)))
+
+
+def horizontal_mask_bounds(width: int, left_right_mask: float) -> tuple[int, int]:
+    edge = int(round(width * clamp_left_right_mask(left_right_mask) / 100.0))
+    edge = min(edge, max(0, (width - 1) // 2))
+    return edge, width - edge
+
+
+def apply_hsv_filter(
+    frame: np.ndarray,
+    settings: HsvSettings,
+    left_right_mask: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    left, right = horizontal_mask_bounds(frame.shape[1], left_right_mask)
+    mask = np.zeros(frame.shape[:2], dtype=np.uint8)
+    if right <= left:
+        return mask, np.zeros_like(frame)
+
+    roi = frame[:, left:right]
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
     low = np.array([settings.h_low, settings.s_low, settings.v_low], dtype=np.uint8)
     high = np.array([settings.h_high, settings.s_high, settings.v_high], dtype=np.uint8)
 
     if settings.wrap_hue:
         high_a = np.array([179, settings.s_high, settings.v_high], dtype=np.uint8)
         low_b = np.array([0, settings.s_low, settings.v_low], dtype=np.uint8)
-        mask = cv2.inRange(hsv, low, high_a) | cv2.inRange(hsv, low_b, high)
+        roi_mask = cv2.inRange(hsv, low, high_a) | cv2.inRange(hsv, low_b, high)
     else:
-        mask = cv2.inRange(hsv, low, high)
+        roi_mask = cv2.inRange(hsv, low, high)
 
     open_size = odd_kernel(settings.open_kernel)
     if open_size:
         kernel = np.ones((open_size, open_size), dtype=np.uint8)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+        roi_mask = cv2.morphologyEx(roi_mask, cv2.MORPH_OPEN, kernel)
 
     close_size = odd_kernel(settings.close_kernel)
     if close_size:
         kernel = np.ones((close_size, close_size), dtype=np.uint8)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        roi_mask = cv2.morphologyEx(roi_mask, cv2.MORPH_CLOSE, kernel)
 
+    mask[:, left:right] = roi_mask
     result = cv2.bitwise_and(frame, frame, mask=mask)
     return mask, result
 
@@ -350,19 +402,108 @@ def panel_label(frame: np.ndarray, text: str) -> np.ndarray:
     return output
 
 
-def compose_view(frame: np.ndarray, mask: np.ndarray, result: np.ndarray, settings: HsvSettings) -> np.ndarray:
+def mask_center_x(mask: np.ndarray, min_pixels: int) -> tuple[float | None, int]:
+    xs = np.nonzero(mask)[1]
+    if xs.size < min_pixels:
+        return None, int(xs.size)
+    return float(np.mean(xs)), int(xs.size)
+
+
+def rotate_frame(frame: np.ndarray, rotation: int) -> np.ndarray:
+    if rotation == 180:
+        return cv2.rotate(frame, cv2.ROTATE_180)
+    if rotation == 0:
+        return frame
+    raise ValueError(f"Unsupported camera rotation: {rotation}")
+
+
+def hide_masked_edges(frame: np.ndarray, left_right_mask: float) -> np.ndarray:
+    left, right = horizontal_mask_bounds(frame.shape[1], left_right_mask)
+    if left <= 0 and right >= frame.shape[1]:
+        return frame
+
+    output = frame.copy()
+    output[:, :left] = (8, 12, 15)
+    output[:, right:] = (8, 12, 15)
+    cv2.line(output, (left, 0), (left, output.shape[0] - 1), (60, 70, 78), 1)
+    cv2.line(output, (right - 1, 0), (right - 1, output.shape[0] - 1), (60, 70, 78), 1)
+    return output
+
+
+def draw_line_measurement(
+    frame: np.ndarray,
+    line_x: float | None,
+    raw_x: float | None,
+    mask_pixels: int,
+    min_pixels: int,
+    left_right_mask: float,
+) -> None:
+    if line_x is None:
+        text = f"medel_knopp: none  pixels={mask_pixels}/{min_pixels} mask={left_right_mask:.0f}%"
+        cv2.putText(
+            frame,
+            text,
+            (10, max(52, frame.shape[0] - 42)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (0, 0, 255),
+            1,
+            cv2.LINE_AA,
+        )
+        return
+
+    x = max(0, min(frame.shape[1] - 1, int(round(line_x))))
+    cv2.line(frame, (x, 0), (x, frame.shape[0] - 1), (0, 0, 255), 2)
+    text = f"medel_knopp x={line_x:.1f}"
+    if raw_x is not None:
+        text += f" raw={raw_x:.1f}"
+    text += f" px={mask_pixels} mask={left_right_mask:.0f}%"
+    cv2.rectangle(frame, (0, frame.shape[0] - 58), (min(frame.shape[1], 390), frame.shape[0] - 30), (15, 20, 24), -1)
+    cv2.putText(
+        frame,
+        text,
+        (10, frame.shape[0] - 39),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        (0, 0, 255),
+        1,
+        cv2.LINE_AA,
+    )
+
+
+def compose_view(
+    frame: np.ndarray,
+    mask: np.ndarray,
+    result: np.ndarray,
+    settings: HsvSettings,
+    line_x: float | None,
+    raw_x: float | None,
+    mask_pixels: int,
+    min_pixels: int,
+    left_right_mask: float,
+) -> np.ndarray:
     mask_bgr = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)
-    mask_pixels = int(np.count_nonzero(mask))
-    percent = 100.0 * mask_pixels / max(1, mask.size)
-    original = panel_label(frame, "Camera")
-    mask_view = panel_label(mask_bgr, f"Mask {mask_pixels} px ({percent:.1f}%)")
-    result_view = panel_label(result, "Filtered result")
+    left, right = horizontal_mask_bounds(mask.shape[1], left_right_mask)
+    active_pixels = max(1, mask.shape[0] * max(0, right - left))
+    percent = 100.0 * mask_pixels / active_pixels
+    original = frame.copy()
+    filtered = result.copy()
+    mask_panel = mask_bgr.copy()
+    draw_line_measurement(original, line_x, raw_x, mask_pixels, min_pixels, left_right_mask)
+    draw_line_measurement(filtered, line_x, raw_x, mask_pixels, min_pixels, left_right_mask)
+    draw_line_measurement(mask_panel, line_x, raw_x, mask_pixels, min_pixels, left_right_mask)
+
+    original = panel_label(original, "Camera")
+    mask_view = panel_label(mask_panel, f"Mask {mask_pixels} px ({percent:.1f}%)")
+    result_view = panel_label(filtered, "Filtered result")
     view = np.hstack([original, mask_view, result_view])
 
+    line_text = "medel_knopp=none" if line_x is None else f"medel_knopp={line_x:.1f}"
     text = (
         f"low=({settings.h_low},{settings.s_low},{settings.v_low}) "
         f"high=({settings.h_high},{settings.s_high},{settings.v_high}) "
-        f"wrap={int(settings.wrap_hue)} open={settings.open_kernel} close={settings.close_kernel}"
+        f"wrap={int(settings.wrap_hue)} open={settings.open_kernel} close={settings.close_kernel} "
+        f"{line_text} left_right_mask={left_right_mask:.0f}%"
     )
     cv2.rectangle(view, (0, view.shape[0] - 30), (view.shape[1], view.shape[0]), (15, 20, 24), -1)
     cv2.putText(
@@ -376,6 +517,25 @@ def compose_view(frame: np.ndarray, mask: np.ndarray, result: np.ndarray, settin
         cv2.LINE_AA,
     )
     return view
+
+
+def compose_single_view(
+    frame: np.ndarray,
+    line_x: float | None,
+    raw_x: float | None,
+    mask_pixels: int,
+    min_pixels: int,
+    left_right_mask: float,
+    scale: float,
+) -> np.ndarray:
+    output = frame.copy()
+    draw_line_measurement(output, line_x, raw_x, mask_pixels, min_pixels, left_right_mask)
+    output = panel_label(output, "Camera")
+    if scale < 0.999:
+        width = max(1, int(round(output.shape[1] * scale)))
+        height = max(1, int(round(output.shape[0] * scale)))
+        output = cv2.resize(output, (width, height), interpolation=cv2.INTER_AREA)
+    return output
 
 
 def make_handler(state: SharedState) -> type[BaseHTTPRequestHandler]:
@@ -481,6 +641,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--width", type=int, default=640)
     parser.add_argument("--height", type=int, default=400)
     parser.add_argument("--fps", type=int, default=15)
+    parser.add_argument(
+        "--camera-rotation",
+        type=int,
+        choices=(0, 180),
+        default=180,
+        help="Rotate the camera image before HSV processing and display.",
+    )
     parser.add_argument("--web-host", default="127.0.0.1")
     parser.add_argument("--web-port", type=int, default=8091)
     parser.add_argument("--jpeg-quality", type=int, default=85)
@@ -495,11 +662,56 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--wrap-hue", action="store_true")
     parser.add_argument("--open-kernel", type=int, default=0)
     parser.add_argument("--close-kernel", type=int, default=0)
+    parser.add_argument("--line-window", type=int, default=10, help="Moving average window for medel_knopp")
+    parser.add_argument("--min-line-pixels", type=int, default=20, help="Minimum HSV pixels required to update medel_knopp")
+    parser.add_argument(
+        "--left-right-mask",
+        type=float,
+        default=0.0,
+        help="Percent of total image width masked on both left and right sides.",
+    )
+    parser.add_argument(
+        "--process-interval-ms",
+        type=int,
+        default=0,
+        help="Minimum time between processed frames; 0 processes every frame",
+    )
+    parser.add_argument(
+        "--viewer-interval-ms",
+        type=int,
+        default=0,
+        help="Minimum time between browser updates; 0 updates every processed frame",
+    )
+    parser.add_argument(
+        "--viewer-mode",
+        choices=("single", "triple"),
+        default="triple",
+        help="single streams only camera+line, triple streams camera+mask+filtered",
+    )
+    parser.add_argument(
+        "--viewer-scale",
+        type=float,
+        default=1.0,
+        help="Scale browser image after processing; useful for reducing latency",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
+    if args.line_window < 1:
+        raise SystemExit("--line-window must be at least 1")
+    if args.min_line_pixels < 1:
+        raise SystemExit("--min-line-pixels must be at least 1")
+    if args.process_interval_ms < 0:
+        raise SystemExit("--process-interval-ms must be >= 0")
+    if args.viewer_interval_ms < 0:
+        raise SystemExit("--viewer-interval-ms must be >= 0")
+    if args.viewer_scale <= 0:
+        raise SystemExit("--viewer-scale must be > 0")
+    if args.left_right_mask < 0 or args.left_right_mask > 45:
+        raise SystemExit("--left-right-mask must be between 0 and 45")
+
     fallback = HsvSettings(
         h_low=args.h_low,
         h_high=args.h_high,
@@ -513,6 +725,9 @@ def main() -> int:
     )
     settings = settings_from_file(args.load, fallback)
     state = SharedState(settings, args.save, args.jpeg_quality)
+    line_average = MovingAverage(args.line_window)
+    process_interval_s = args.process_interval_ms / 1000.0
+    viewer_limiter = RateLimiter(args.viewer_interval_ms / 1000.0)
 
     server = ThreadingHTTPServer((args.web_host, args.web_port), make_handler(state))
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -531,11 +746,61 @@ def main() -> int:
             pipeline.start()
             print(f"Opened {device.getDeviceId()}")
             print(f"Product: {device.getProductName()}")
+            print(f"medel_knopp: window={args.line_window}, min pixels={args.min_line_pixels}")
+            if args.process_interval_ms:
+                print(f"Processing interval: {args.process_interval_ms} ms")
+            if args.viewer_interval_ms:
+                print(f"Viewer interval: {args.viewer_interval_ms} ms")
+            print(f"Viewer mode: {args.viewer_mode}, scale={args.viewer_scale}")
+            print(f"left_right_mask: {args.left_right_mask:.0f}%")
+
+            last_processed = 0.0
             while pipeline.isRunning() and state.running:
-                frame = queue.get().getCvFrame()
+                frame = rotate_frame(queue.get().getCvFrame(), args.camera_rotation)
+                now = time.monotonic()
+                if process_interval_s and now - last_processed < process_interval_s:
+                    continue
+                last_processed = now
+
                 current = state.get_settings()
-                mask, result = apply_hsv_filter(frame, current)
-                state.update_jpeg(compose_view(frame, mask, result, current))
+                view_frame = hide_masked_edges(frame, args.left_right_mask)
+                mask, result = apply_hsv_filter(frame, current, args.left_right_mask)
+                raw_x, mask_pixels = mask_center_x(mask, args.min_line_pixels)
+                if raw_x is None:
+                    line_average.reset()
+                    line_x = None
+                else:
+                    line_x = line_average.update(raw_x)
+                if not viewer_limiter.ready():
+                    continue
+
+                if args.viewer_mode == "single":
+                    view = compose_single_view(
+                        view_frame,
+                        line_x,
+                        raw_x,
+                        mask_pixels,
+                        args.min_line_pixels,
+                        args.left_right_mask,
+                        args.viewer_scale,
+                    )
+                else:
+                    view = compose_view(
+                        view_frame,
+                        mask,
+                        result,
+                        current,
+                        line_x,
+                        raw_x,
+                        mask_pixels,
+                        args.min_line_pixels,
+                        args.left_right_mask,
+                    )
+                    if args.viewer_scale < 0.999:
+                        width = max(1, int(round(view.shape[1] * args.viewer_scale)))
+                        height = max(1, int(round(view.shape[0] * args.viewer_scale)))
+                        view = cv2.resize(view, (width, height), interpolation=cv2.INTER_AREA)
+                state.update_jpeg(view)
     finally:
         state.stop()
         server.shutdown()

@@ -1,3 +1,6 @@
 depthai
+flask
 numpy
 opencv-python-headless
+python-can
+pyserial
