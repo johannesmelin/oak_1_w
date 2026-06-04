@@ -4,7 +4,7 @@ set -euo pipefail
 rule_file="/etc/udev/rules.d/80-oak-1-w-depthai.rules"
 
 sudo tee "$rule_file" >/dev/null <<'RULE'
-SUBSYSTEM=="usb", ATTRS{idVendor}=="03e7", MODE="0666", GROUP="plugdev"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="03e7", MODE="0666"
 RULE
 
 sudo udevadm control --reload-rules

@@ -47,6 +47,8 @@ scripts/oak1w_install_udev_rules.sh
 ```
 
 Koppla sedan ur och in kameran igen och kor connect-check en gang till.
+Regeln maste installeras pa den Linux-maskin dar kameran sitter fysiskt, inte
+pa en annan dator som bara visar webblasaren.
 
 ## HSV-livestream
 
